@@ -1,0 +1,664 @@
+#!/usr/bin/env python3
+"""
+reorganize_export.py
+
+Reorganizes the flat output of an Islandora Workbench export_csv/
+get_data_from_view run into a templated, hierarchical directory
+structure, based on the export's own manifest CSV. Standalone --
+doesn't modify islandora_workbench itself.
+
+Usage:
+    python3 reorganize_export.py \\
+        --csv /path/to/export.csv \\
+        --folder-template "{field_model}/{title}" \\
+        --filename-template "{node_id}-{title}.{extension}" \\
+        --dry-run
+
+Always copies -- never moves or deletes anything from the original flat
+export. If you want to free up the space taken by the original export
+afterward, do that yourself, deliberately, as a separate step once
+you've confirmed the new structure is correct.
+
+See --help for all options.
+"""
+
+import argparse
+import csv
+import getpass
+import logging
+import os
+import re
+import shutil
+import sys
+from datetime import datetime
+
+try:
+    from ruamel.yaml import YAML
+
+    _yaml = YAML(typ="safe")
+    HAVE_YAML = True
+except ImportError:
+    HAVE_YAML = False
+
+
+TOKEN_PATTERN = re.compile(r"\{([a-zA-Z0-9_]+)\}")
+
+# Workbench's own export_csv template rows -- skip these if present, they
+# aren't real data.
+TEMPLATE_ROW_MARKERS = {
+    "REMOVE THIS COLUMN (KEEP THIS ROW)",
+    "LABEL (REMOVE THIS ROW)",
+    "NUMBER OF VALUES ALLOWED (REMOVE THIS ROW)",
+}
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Reorganize a flat Workbench export into a templated, "
+        "hierarchical directory structure, using the export's own manifest "
+        "CSV as the source of truth."
+    )
+    parser.add_argument("--csv", required=True, help="Path to the export's manifest CSV.")
+    parser.add_argument(
+        "--config",
+        help="Path to the Workbench YAML config used for this export. "
+        "If given, used to determine file columns reliably instead of "
+        "guessing, and to resolve {file_type} for the default 'file' "
+        "column if the YAML has an export_file_media_use_term_label "
+        "key set (not a real Workbench setting -- just an optional "
+        "extra key this script looks for). Requires the config to "
+        "still match how the export was actually run.",
+    )
+    parser.add_argument(
+        "--file-columns",
+        help="Comma-separated list of CSV column names that contain file "
+        "paths. Takes priority over --config and auto-detection if given.",
+    )
+    parser.add_argument(
+        "--folder-template",
+        default="{node_id}",
+        help='Template for the directory path of EACH node in the '
+        'hierarchy (applied once per ancestor level). Example: '
+        '"{field_model}/{title}". Default: "{node_id}".',
+    )
+    parser.add_argument(
+        "--filename-template",
+        default="{node_id}-{filename}.{extension}",
+        help='Template for the final filename. "{filename}" (without '
+        'extension) and "{extension}" are always available, derived from '
+        "the file's own original name, in addition to any CSV column. "
+        'Default: "{node_id}-{filename}.{extension}".',
+    )
+    parser.add_argument(
+        "--parent-field",
+        default="field_member_of",
+        help="CSV column holding each node's parent node ID(s). "
+        "Default: field_member_of.",
+    )
+    parser.add_argument(
+        "--subdelimiter",
+        default="|",
+        help="Delimiter used for multi-valued CSV fields (matching "
+        "Workbench's own convention). Default: '|'.",
+    )
+    parser.add_argument(
+        "--blank-placeholder",
+        default="",
+        help="Value to use for a blank CSV column (e.g. no field_weight "
+        "set) -- a number, a word, or left unset for empty (default; "
+        "note this can produce \"1143--file.jpg\"-style double "
+        "separators). Letters/digits/underscore/hyphen only. Never "
+        "applied to {node_id}/{file_type}/{filename}/{extension}, "
+        "which render as empty when absent regardless.",
+    )
+    parser.add_argument(
+        "--multi-parent-mode",
+        default="duplicate",
+        choices=["warn", "duplicate"],
+        help="'warn' places the file under the first listed parent only, "
+        "with a warning. 'duplicate' places the file normally under the "
+        "first parent, then copies it again under each additional parent. "
+        "Default: duplicate.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        required=True,
+        help="Root directory for the new, reorganized structure.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print every planned action without touching the filesystem.",
+    )
+    parser.add_argument(
+        "--log-file",
+        help="Path to write a detailed, durable log of every action "
+        "(placed, duplicated, skipped, failed) to, in addition to the "
+        "console summary. Recommended for any real (non-dry-run) run, "
+        "since the console output alone isn't kept anywhere afterward.",
+    )
+    parser.add_argument(
+        "--updated-manifest-csv",
+        help="Path to write a copy of the input --csv with its file "
+        "column(s) rewritten to the new destination paths, so the "
+        "manifest stays an accurate record after reorganizing. Without "
+        "this, the original --csv continues to list the old, now-stale "
+        "flat paths.",
+    )
+    return parser.parse_args()
+
+
+def read_manifest_csv(csv_path):
+    """Read the manifest CSV, skipping export_csv's own template rows if
+    present. Returns (header, [row_dict, ...]).
+    """
+    with open(csv_path, "r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        header = reader.fieldnames
+        rows = []
+        for row in reader:
+            first_col = header[0]
+            if row.get(first_col, "").strip() in TEMPLATE_ROW_MARKERS:
+                continue
+            rows.append(row)
+    return header, rows
+
+
+def load_yaml_config(config_path):
+    """Load the Workbench YAML config. Exits with a clear error if
+    ruamel.yaml isn't installed.
+    """
+    if not HAVE_YAML:
+        sys.exit(
+            "Error: --config given but ruamel.yaml is not installed. "
+            "Install it, or use --file-columns instead."
+        )
+    with open(config_path, "r", encoding="utf-8") as f:
+        return _yaml.load(f)
+
+
+def get_file_type_label(col, loaded_config):
+    """Return the display label for a file column. The default 'file'
+    column has no inherently descriptive name -- if the YAML config
+    sets export_file_media_use_term_label (not a real Workbench
+    setting; an optional extra key this script looks for), use that
+    for the 'file' column specifically instead of the literal name.
+    """
+    if col == "file" and loaded_config:
+        label = loaded_config.get("export_file_media_use_term_label")
+        if label:
+            return str(label)
+    return col
+
+
+def determine_file_columns(header, rows, args, loaded_config):
+    """Resolve which CSV columns contain file paths, in priority order:
+    --file-columns > --config > auto-detection.
+    """
+    if args.file_columns:
+        columns = [c.strip() for c in args.file_columns.split(",")]
+        missing = [c for c in columns if c not in header]
+        if missing:
+            sys.exit(f"Error: --file-columns includes unknown column(s): {missing}")
+        return columns
+
+    if loaded_config is not None:
+        columns = []
+        if loaded_config.get("export_file_directory") and not loaded_config.get(
+            "export_file_url_instead_of_download", False
+        ):
+            if "file" in header:
+                columns.append("file")
+        for entry in loaded_config.get("additional_files", []) or []:
+            for column_name in entry.keys():
+                if column_name in header:
+                    columns.append(column_name)
+        if not columns:
+            print(
+                "Warning: --config given, but no file columns were resolved "
+                "from it (export_file_url_instead_of_download may be set, "
+                "meaning the CSV contains URLs, not local file paths, which "
+                "this script does not relocate). Falling back to "
+                "auto-detection.",
+                file=sys.stderr,
+            )
+        else:
+            return columns
+
+    # Auto-detection: a column counts as a file column if a sample of its
+    # non-empty values are real, existing paths on disk. Split on the
+    # subdelimiter first -- a column can hold more than one file per row
+    # (e.g. "a.jpg|b.jpg"), and checking that whole unsplit string
+    # against the filesystem would never match.
+    columns = []
+    for col in header:
+        sample = []
+        for r in rows[:25]:
+            if not r.get(col):
+                continue
+            sample.extend(
+                p.strip() for p in r[col].split(args.subdelimiter) if p.strip()
+            )
+        if not sample:
+            continue
+        looks_like_files = sum(1 for v in sample if os.path.exists(v))
+        if looks_like_files >= max(1, len(sample) // 2):
+            columns.append(col)
+    return columns
+
+
+def validate_templates(folder_template, filename_template, header):
+    """Fail fast if a template references an unknown column.
+    filename/extension/file_type are always allowed (derived, not real
+    CSV columns).
+    """
+    allowed_extras = {"filename", "extension", "file_type", "node_id"} | RUN_LEVEL_TOKENS
+    for token in TOKEN_PATTERN.findall(folder_template):
+        if token not in header and token not in allowed_extras:
+            sys.exit(
+                f'Error: --folder-template references unknown column "{token}". '
+                f"Available columns: {header}, or node_id/file_type."
+            )
+    for token in TOKEN_PATTERN.findall(filename_template):
+        if token not in header and token not in allowed_extras:
+            sys.exit(
+                f'Error: --filename-template references unknown column "{token}". '
+                f"Available columns: {header}, or filename/extension/file_type."
+            )
+
+
+BLANK_PLACEHOLDER_PATTERN = re.compile(r"^[A-Za-z0-9_-]*$")
+
+
+def validate_blank_placeholder(blank_placeholder):
+    """Reject --blank-placeholder outright if it has characters outside
+    the allowlist, rather than silently sanitizing it like other values.
+    """
+    if blank_placeholder and not BLANK_PLACEHOLDER_PATTERN.match(blank_placeholder):
+        bad_chars = sorted(set(re.findall(r"[^A-Za-z0-9_-]", blank_placeholder)))
+        sys.exit(
+            f'Error: --blank-placeholder "{blank_placeholder}" contains '
+            f"disallowed character(s): {', '.join(bad_chars)}. Allowed: "
+            f"letters, digits, underscore (_), hyphen (-)."
+        )
+
+
+RUN_LEVEL_TOKENS = {"timestamp", "date", "time", "username", "epoch"}
+DERIVED_TOKENS = {"node_id", "file_type", "filename", "extension"} | RUN_LEVEL_TOKENS
+
+
+def get_run_level_tokens():
+    """Compute timestamp/date/time/username/epoch once, at script
+    start -- the same values apply to every file in the run, unlike
+    per-node tokens like file_type. Filename-safe formats (no ':' or
+    '/'). epoch is whole seconds since 1970-01-01, same convention as
+    Unix `date +%s`.
+    """
+    now = datetime.now()
+    return {
+        "timestamp": now.strftime("%Y%m%d_%H%M%S"),
+        "date": now.strftime("%Y-%m-%d"),
+        "time": now.strftime("%H-%M-%S"),
+        "username": getpass.getuser(),
+        "epoch": str(int(now.timestamp())),
+    }
+
+
+def render_template(template, row, extra=None, blank_placeholder=""):
+    """Fill a {token} template from a row dict plus optional extras
+    (filename/extension/file_type). A blank real CSV column renders as
+    blank_placeholder, not the node's own ID -- substituting a
+    different column's value for a blank one would be its own kind of
+    confusing. Derived tokens (node_id, file_type, filename, extension)
+    are a different case -- they don't apply at every point in a
+    template (e.g. file_type only applies to the leaf node), so they
+    always render as empty, ignoring blank_placeholder.
+    """
+    values = dict(row)
+    if extra:
+        values.update(extra)
+
+    def replace(match):
+        token = match.group(1)
+        val = values.get(token, "")
+        if not val and token not in DERIVED_TOKENS:
+            val = blank_placeholder
+        # Sanitize for filesystem safety, and replace whitespace with
+        # underscores for clean, script-friendly paths.
+        val = str(val).strip()
+        val = re.sub(r'[\\/:*?"<>|]', "_", val)
+        val = re.sub(r"\s+", "_", val)
+        return val
+
+    rendered = TOKEN_PATTERN.sub(replace, template)
+
+    if blank_placeholder == "":
+        # An empty value leaves the template's own "-" separators
+        # dangling (e.g. "1143--file.jpg", "-file.jpg", "1143-.jpg").
+        # Clean those up: collapse doubled hyphens, then drop a leading
+        # or trailing one.
+        rendered = re.sub(r"-{2,}", "-", rendered)
+        rendered = re.sub(r"^-|-(?=\.|$)", "", rendered)
+
+    return rendered
+
+
+def get_deduped_path(path, claimed_paths):
+    """Append _1, _2, ... if path already exists or was already
+    claimed this run (mirrors Workbench's own dedup convention).
+    claimed_paths catches collisions a --dry-run can't see on disk,
+    since nothing's actually written yet.
+    """
+    def is_taken(p):
+        return os.path.exists(p) or p in claimed_paths
+
+    if not is_taken(path):
+        claimed_paths.add(path)
+        return path
+    base, ext = os.path.splitext(path)
+    counter = 1
+    while True:
+        candidate = f"{base}_{counter}{ext}"
+        if not is_taken(candidate):
+            claimed_paths.add(candidate)
+            return candidate
+        counter += 1
+
+
+def render_node_folder_segment(
+    row, node_id, folder_template, file_type=None, blank_placeholder="", run_extras=None
+):
+    """Render one node's own folder segment. file_type only applies to
+    the leaf whose file is being placed -- leave it None for ancestors.
+    """
+    extra = {"node_id": node_id}
+    if file_type is not None:
+        extra["file_type"] = file_type
+    if run_extras:
+        extra.update(run_extras)
+    return render_template(folder_template, row, extra, blank_placeholder)
+
+
+def build_ancestor_path(
+    node_id, rows_by_id, folder_template, output_dir, warned_missing_parents,
+    blank_placeholder="", run_extras=None,
+):
+    """Build the path for node_id's ancestors only (not its own
+    segment -- callers add that via render_node_folder_segment()).
+    Call once per node, not once per file.
+    """
+    segments = []
+    visited = {node_id}
+    current = rows_by_id.get(node_id, {}).get("_first_parent_id")
+    while current:
+        if current in visited:
+            break  # cycle protection
+        visited.add(current)
+        row = rows_by_id.get(current)
+        if row is None:
+            # Parent is out of scope for this export -- use its bare ID.
+            if current not in warned_missing_parents:
+                logging.warning(
+                    f"Node {current} is referenced as a parent but isn't "
+                    f"itself a row in this CSV; using its bare node ID for "
+                    f"that path segment."
+                )
+                warned_missing_parents.add(current)
+            segments.append(current)
+            break
+        segments.append(
+            render_node_folder_segment(
+                row, current, folder_template, blank_placeholder=blank_placeholder, run_extras=run_extras
+            )
+        )
+        current = row.get("_first_parent_id")
+    segments.reverse()
+    return os.path.join(output_dir, *segments)
+
+
+def place_file(source_path, dest_path, dry_run, action_log, claimed_paths, action_label="copy"):
+    """Copy source_path to dest_path (deduped). Never moves/deletes the
+    source. Returns the actual destination on success, or None on
+    failure -- logs the error instead of raising, so one bad file
+    doesn't abort the whole run.
+    """
+    dest_path = get_deduped_path(dest_path, claimed_paths)
+    action_log.append((action_label, source_path, dest_path))
+
+    if dry_run:
+        logging.info(f"[DRY RUN] Would {action_label}: {source_path} -> {dest_path}")
+        return dest_path
+
+    try:
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        shutil.copy2(source_path, dest_path)
+        past_tense = {"copy": "Copied", "duplicate": "Duplicated"}.get(
+            action_label, f"{action_label.capitalize()}d"
+        )
+        logging.info(f"{past_tense}: {source_path} -> {dest_path}")
+        return dest_path
+    except OSError as e:
+        logging.error(f"Failed to {action_label} {source_path} -> {dest_path}: {e}")
+        return None
+
+
+def setup_logging(log_file_path):
+    """Console gets warnings/errors and the summary, as before. If
+    log_file_path is given, every action is also logged there at INFO
+    level for a durable record the console alone doesn't keep.
+    """
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+
+    console_handler = logging.StreamHandler(sys.stderr)
+    console_handler.setLevel(logging.WARNING)
+    console_handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    root_logger.addHandler(console_handler)
+
+    if log_file_path:
+        file_handler = logging.FileHandler(log_file_path, mode="a", encoding="utf-8")
+        file_handler.setLevel(logging.INFO)
+        file_handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s: %(message)s")
+        )
+        root_logger.addHandler(file_handler)
+        logging.info(f"=== reorganize_export.py run started, log: {log_file_path} ===")
+
+
+def write_updated_manifest(csv_path, header, rows, new_values, subdelimiter):
+    """Write a copy of the original manifest with file-column values
+    rewritten to the new destination paths actually used, so the CSV
+    stays an accurate record after reorganizing. A file column with no
+    recorded new value (e.g. everything in it was skipped) is left
+    exactly as it was in the original.
+    """
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=header)
+        writer.writeheader()
+        for row in rows:
+            node_id = row.get("node_id")
+            out_row = {col: row.get(col, "") for col in header}
+            for (r_node_id, col), new_paths in new_values.items():
+                if r_node_id == node_id:
+                    out_row[col] = subdelimiter.join(new_paths)
+            writer.writerow(out_row)
+    logging.info(f"Updated manifest written to {csv_path}")
+
+
+def main():
+    args = parse_args()
+    setup_logging(args.log_file)
+    header, rows = read_manifest_csv(args.csv)
+
+    if "node_id" not in header:
+        sys.exit('Error: CSV has no "node_id" column -- is this a real Workbench manifest?')
+
+    validate_templates(args.folder_template, args.filename_template, header)
+    validate_blank_placeholder(args.blank_placeholder)
+    loaded_config = load_yaml_config(args.config) if args.config else None
+    run_extras = get_run_level_tokens()
+    file_columns = determine_file_columns(header, rows, args, loaded_config)
+    if not file_columns:
+        sys.exit(
+            "Error: no file columns could be determined. Use --file-columns "
+            "to specify them explicitly."
+        )
+    print(f"Using file column(s): {file_columns}")
+    logging.info(f"Using file column(s): {file_columns}")
+
+    rows_by_id = {row["node_id"]: row for row in rows if row.get("node_id")}
+
+    # Precompute each row's parent list (for multi-parent handling) and its
+    # first parent (for ancestor-path building).
+    for row in rows_by_id.values():
+        raw_parent = row.get(args.parent_field, "") or ""
+        parents = [p.strip() for p in raw_parent.split(args.subdelimiter) if p.strip()]
+        row["_parent_ids"] = parents
+        row["_first_parent_id"] = parents[0] if parents else None
+
+    warned_missing_parents = set()
+    action_log = []
+    claimed_paths = set()
+    new_values = {}  # (node_id, col) -> [new dest path, ...], for manifest regeneration
+    files_placed = 0
+    files_duplicated = 0
+    files_skipped_url = 0
+    files_skipped_missing = 0
+    files_failed = 0
+
+    for row in rows_by_id.values():
+        node_id = row["node_id"]
+        # Ancestors ABOVE this node -- shared across every file this node
+        # has, since none of them represent a specific file_type.
+        ancestor_dir = build_ancestor_path(
+            node_id, rows_by_id, args.folder_template, args.output_dir,
+            warned_missing_parents, args.blank_placeholder, run_extras,
+        )
+
+        for col in file_columns:
+            raw_value = row.get(col, "")
+            if not raw_value:
+                continue
+            for source_path in raw_value.split(args.subdelimiter):
+                source_path = source_path.strip()
+                if not source_path:
+                    continue
+                if source_path.startswith("http://") or source_path.startswith("https://"):
+                    files_skipped_url += 1
+                    continue
+                if not os.path.exists(source_path):
+                    logging.warning(
+                        f'File listed for node {node_id} does not exist on '
+                        f'disk, skipping: "{source_path}"'
+                    )
+                    files_skipped_missing += 1
+                    continue
+
+                orig_filename = os.path.basename(source_path)
+                stem, ext = os.path.splitext(orig_filename)
+                ext = ext.lstrip(".")
+                file_type_label = get_file_type_label(col, loaded_config)
+                filename_extra = {"filename": stem, "extension": ext, "file_type": file_type_label}
+                filename_extra.update(run_extras)
+                filename = render_template(
+                    args.filename_template, row, filename_extra, args.blank_placeholder,
+                )
+                # This node's OWN folder segment, rendered per file column
+                # so {file_type} can vary -- then joined under the shared
+                # ancestor path computed above.
+                own_segment = render_node_folder_segment(
+                    row, node_id, args.folder_template, file_type=file_type_label,
+                    blank_placeholder=args.blank_placeholder, run_extras=run_extras,
+                )
+                node_dir = os.path.join(ancestor_dir, own_segment)
+                dest_path = os.path.join(node_dir, filename)
+
+                parents = row["_parent_ids"]
+                multi_parent = len(parents) > 1
+
+                placed = place_file(source_path, dest_path, args.dry_run, action_log, claimed_paths)
+                if placed is None:
+                    files_failed += 1
+                    continue
+                files_placed += 1
+                new_values.setdefault((node_id, col), []).append(placed)
+
+                if multi_parent:
+                    if args.multi_parent_mode == "warn":
+                        logging.warning(
+                            f"Node {node_id} has multiple parents {parents}; "
+                            f'file placed only under the first ("{parents[0]}"). '
+                            f"Use --multi-parent-mode duplicate to place it "
+                            f"under every parent."
+                        )
+                    else:
+                        for other_parent in parents[1:]:
+                            # other_parent's ancestors + its own segment
+                            # (no file_type -- it's not the file being
+                            # placed), then this node's segment (with
+                            # file_type) underneath.
+                            other_parent_ancestors = build_ancestor_path(
+                                other_parent,
+                                rows_by_id,
+                                args.folder_template,
+                                args.output_dir,
+                                warned_missing_parents,
+                                args.blank_placeholder,
+                                run_extras,
+                            )
+                            other_parent_row = rows_by_id.get(other_parent)
+                            if other_parent_row is not None:
+                                other_parent_segment = render_node_folder_segment(
+                                    other_parent_row, other_parent, args.folder_template,
+                                    blank_placeholder=args.blank_placeholder, run_extras=run_extras,
+                                )
+                            else:
+                                other_parent_segment = other_parent
+                            this_node_segment = render_node_folder_segment(
+                                row, node_id, args.folder_template, file_type=file_type_label,
+                                blank_placeholder=args.blank_placeholder, run_extras=run_extras,
+                            )
+                            other_node_dir = os.path.join(
+                                other_parent_ancestors, other_parent_segment, this_node_segment
+                            )
+                            other_dest = os.path.join(other_node_dir, filename)
+                            duplicated = place_file(
+                                placed, other_dest, args.dry_run, action_log, claimed_paths,
+                                action_label="duplicate",
+                            )
+                            if duplicated is None:
+                                files_failed += 1
+                            else:
+                                files_duplicated += 1
+                                new_values.setdefault((node_id, col), []).append(duplicated)
+
+    if args.updated_manifest_csv and not args.dry_run:
+        write_updated_manifest(
+            args.updated_manifest_csv, header, rows, new_values, args.subdelimiter
+        )
+    elif args.updated_manifest_csv and args.dry_run:
+        logging.info(
+            f"--dry-run given; not writing {args.updated_manifest_csv} "
+            f"(no real destination paths exist yet)."
+        )
+
+    print()
+    print(f"{'Would place' if args.dry_run else 'Placed'}: {files_placed} file(s)")
+    print(f"{'Would duplicate' if args.dry_run else 'Duplicated'}: {files_duplicated} file(s)")
+    if files_failed:
+        print(f"FAILED: {files_failed} file(s) -- see log for details")
+    if files_skipped_url:
+        print(f"Skipped (URL, not a local file): {files_skipped_url}")
+    if files_skipped_missing:
+        print(f"Skipped (listed file not found on disk): {files_skipped_missing}")
+
+    if args.dry_run:
+        print()
+        print("Dry run -- planned actions:")
+        for action, src, dest in action_log:
+            print(f"  [{action}] {src}  ->  {dest}")
+
+
+if __name__ == "__main__":
+    main()
+
