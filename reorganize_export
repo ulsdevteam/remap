@@ -30,6 +30,7 @@ import os
 import re
 import shutil
 import sys
+import unicodedata
 from datetime import datetime
 
 try:
@@ -41,7 +42,209 @@ except ImportError:
     HAVE_YAML = False
 
 
-TOKEN_PATTERN = re.compile(r"\{([a-zA-Z0-9_]+)\}")
+TOKEN_PATTERN = re.compile(r"\{([a-zA-Z0-9_]+)((?::[^}]*)?)\}")
+# Unlikely to collide with real data -- used internally only, never
+# written to disk (always stripped out before a path is used).
+_EMPTY_TOKEN_MARKER = "\x00EMPTY\x00"
+
+
+def _parse_slash_delimited(spec_str, i, n, kind):
+    """Parse 'kind/first/second/' starting at spec_str[i]. Returns
+    (first, second, index right after the closing slash). Shared by
+    'r' (regex substitution) and 's' (literal substitution), which
+    only differ in how first/second get applied, not how they're
+    written in a template.
+    """
+    if i + 1 >= n or spec_str[i + 1] != "/":
+        raise ValueError(f"'{kind}' formatter needs '{kind}/pattern/replacement/' (in {spec_str!r})")
+    slashes = []
+    j = i + 2
+    while j < n and len(slashes) < 2:
+        if spec_str[j] == "/" and spec_str[j - 1] != "\\":
+            slashes.append(j)
+        j += 1
+    if len(slashes) < 2:
+        raise ValueError(f"Unterminated '{kind}/pattern/replacement/' (in {spec_str!r})")
+    first = spec_str[i + 2 : slashes[0]]
+    second = spec_str[slashes[0] + 1 : slashes[1]]
+    return first, second, slashes[1] + 1
+
+
+def parse_formatters(spec_str):
+    """Parse a formatter chain like ':p4', ':c1-8', ':r/x/y/', or
+    chained like ':c1-8:p10' into a list of (kind, args) tuples.
+    Raises ValueError with a readable message on malformed syntax --
+    callers should catch this at validation time, not per-row.
+    """
+    formatters = []
+    i, n = 0, len(spec_str)
+    while i < n:
+        if spec_str[i] == ":":
+            i += 1
+            continue
+        kind = spec_str[i]
+        if kind == "p":
+            j = i + 1
+            while j < n and spec_str[j].isdigit():
+                j += 1
+            if j == i + 1:
+                raise ValueError(f"'p' formatter needs a width, e.g. 'p4' (in {spec_str!r})")
+            formatters.append(("p", spec_str[i + 1 : j]))
+            i = j
+        elif kind == "c":
+            j = i + 1
+            while j < n and spec_str[j] != ":":
+                j += 1
+            if not re.match(r"^-?\d+-?\d*$|^~\d+$", spec_str[i + 1 : j]):
+                raise ValueError(f"Invalid 'c' spec {spec_str[i+1:j]!r} (in {spec_str!r})")
+            formatters.append(("c", spec_str[i + 1 : j]))
+            i = j
+        elif kind in ("r", "s"):
+            first, second, i = _parse_slash_delimited(spec_str, i, n, kind)
+            formatters.append((kind, (first, second)))
+        elif kind in ("u", "l", "t", "a"):
+            formatters.append((kind, None))
+            i += 1
+        elif kind == "d":
+            if i + 1 >= n or spec_str[i + 1] != "'":
+                raise ValueError(f"'d' formatter needs \"d'default'\" (in {spec_str!r})")
+            j = i + 2
+            while j < n and spec_str[j] != "'":
+                j += 1
+            if j >= n:
+                raise ValueError(f"Unterminated \"d'default'\" (in {spec_str!r})")
+            formatters.append(("d", spec_str[i + 2 : j]))
+            i = j + 1
+        else:
+            raise ValueError(
+                f"Unknown formatter {kind!r} (in {spec_str!r}); expected p, c, r, u, l, t, a, s, or d"
+            )
+    return formatters
+
+
+def apply_ascii_fold(val):
+    """Approximate ASCII-fold via NFKD decomposition (e.g. e -> e,
+    n -> n, u -> u). Standard-library only, no transliteration
+    package available -- won't convert non-Latin scripts or ligatures
+    (ae) to ASCII; those pass through unchanged (or get stripped by
+    the existing illegal-character sanitization if applicable).
+    """
+    decomposed = unicodedata.normalize("NFKD", val)
+    return decomposed.encode("ascii", "ignore").decode("ascii")
+
+
+def apply_pad(val, width_str, node_id, token_name):
+    """Zero-pad a numeric value to width_str characters. Only applies
+    to non-negative integers -- anything else logs a warning and
+    skips padding for this one row rather than producing a misleading
+    result.
+    """
+    width = int(width_str)
+    if val.lstrip("-").isdigit() and not val.startswith("-"):
+        return val.zfill(width)
+    if val.startswith("-") and val[1:].isdigit():
+        logging.warning(
+            f"Node {node_id}: {{{token_name}:p{width}}} -- unexpected negative "
+            f"value {val!r}, skipping padding for this row."
+        )
+    else:
+        logging.warning(
+            f"Node {node_id}: {{{token_name}:p{width}}} applied to non-numeric "
+            f"value {val!r}, skipping padding for this row."
+        )
+    return val
+
+
+def apply_char_slice(val, spec):
+    """Slice val per spec: 'N-' keeps from position N to the end,
+    'N-M' keeps positions N through M (1-indexed, inclusive), '-N'
+    keeps the last N characters (Python's own negative-slicing
+    convention), '~N' truncates to at most N characters without
+    splitting a word. Out-of-range slices just return whatever
+    Python's own slicing gives, same as any other graceful
+    degradation here.
+    """
+    if spec.startswith("~"):
+        return _truncate_at_word_boundary(val, int(spec[1:]))
+    if spec.startswith("-"):
+        n = int(spec[1:])
+        return val[-n:]
+    if spec.endswith("-"):
+        n = int(spec[:-1])
+        return val[n - 1 :]
+    start_str, end_str = spec.split("-", 1)
+    return val[int(start_str) - 1 : int(end_str)]
+
+
+def _truncate_at_word_boundary(val, n):
+    """Truncate to at most n characters without cutting a word in
+    half. If the cut point already lands on whitespace, that's a
+    clean boundary already. Otherwise back up to the last whitespace
+    within the first n characters and cut there, dropping the partial
+    word. If there's no whitespace at all to back up to (one long
+    word), fall back to a hard cut at n.
+    """
+    if len(val) <= n:
+        return val
+    truncated = val[:n]
+    if val[n].isspace():
+        return truncated.rstrip()
+    last_space = truncated.rfind(" ")
+    if last_space == -1:
+        return truncated
+    return truncated[:last_space]
+
+
+def apply_regex_sub(val, pattern, replacement):
+    """Apply a regex substitution. Logs a warning and returns val
+    unchanged if the pattern itself is invalid, rather than crashing
+    the whole run over one bad template.
+    """
+    try:
+        return re.sub(pattern, replacement, val)
+    except re.error as e:
+        logging.warning(f"Invalid regex {pattern!r} in template: {e}. Leaving value unchanged.")
+        return val
+
+
+def apply_literal_sub(val, old, new):
+    """Plain, literal substring replacement -- no regex, no escaping
+    needed. The approachable alternative to 'r' for a simple find/replace.
+    """
+    return val.replace(old, new)
+
+
+def apply_parsed_formatters(parsed, val, node_id, token_name):
+    """Apply an already-parsed formatter chain, in order. Skips 'd'
+    entries -- the per-token default is resolved earlier, during
+    blank-value handling in render_template(), not applied here as a
+    transformation on an already-non-blank value.
+    """
+    for kind, args in parsed:
+        if kind == "d":
+            continue
+        elif kind == "p":
+            val = apply_pad(val, args, node_id, token_name)
+        elif kind == "c":
+            val = apply_char_slice(val, args)
+        elif kind == "r":
+            val = apply_regex_sub(val, args[0], args[1])
+        elif kind == "s":
+            val = apply_literal_sub(val, args[0], args[1])
+        elif kind == "u":
+            val = val.upper()
+        elif kind == "l":
+            val = val.lower()
+        elif kind == "t":
+            val = val.title()
+        elif kind == "a":
+            val = apply_ascii_fold(val)
+    return val
+
+
+def apply_formatters(val, spec_str, node_id, token_name):
+    """Parse spec_str and apply the resulting formatter chain to val."""
+    return apply_parsed_formatters(parse_formatters(spec_str), val, node_id, token_name)
 
 # Workbench's own export_csv template rows -- skip these if present, they
 # aren't real data.
@@ -248,23 +451,26 @@ def determine_file_columns(header, rows, args, loaded_config):
 
 
 def validate_templates(folder_template, filename_template, header):
-    """Fail fast if a template references an unknown column.
-    filename/extension/file_type are always allowed (derived, not real
-    CSV columns).
+    """Fail fast if a template references an unknown column or has a
+    malformed formatter chain (e.g. ':x5', unterminated ':r/.../.../'.
     """
     allowed_extras = {"filename", "extension", "file_type", "node_id"} | RUN_LEVEL_TOKENS
-    for token in TOKEN_PATTERN.findall(folder_template):
-        if token not in header and token not in allowed_extras:
-            sys.exit(
-                f'Error: --folder-template references unknown column "{token}". '
-                f"Available columns: {header}, or node_id/file_type."
-            )
-    for token in TOKEN_PATTERN.findall(filename_template):
-        if token not in header and token not in allowed_extras:
-            sys.exit(
-                f'Error: --filename-template references unknown column "{token}". '
-                f"Available columns: {header}, or filename/extension/file_type."
-            )
+
+    def check(template, arg_name):
+        for token, spec_str in TOKEN_PATTERN.findall(template):
+            if token not in header and token not in allowed_extras:
+                sys.exit(
+                    f'Error: --{arg_name} references unknown column "{token}". '
+                    f"Available columns: {header}, or {sorted(allowed_extras)}."
+                )
+            if spec_str:
+                try:
+                    parse_formatters(spec_str)
+                except ValueError as e:
+                    sys.exit(f"Error: --{arg_name}: {e}")
+
+    check(folder_template, "folder-template")
+    check(filename_template, "filename-template")
 
 
 BLANK_PLACEHOLDER_PATTERN = re.compile(r"^[A-Za-z0-9_-]*$")
@@ -319,26 +525,48 @@ def render_template(template, row, extra=None, blank_placeholder=""):
         values.update(extra)
 
     def replace(match):
-        token = match.group(1)
+        token, spec_str = match.group(1), match.group(2)
         val = values.get(token, "")
+
+        parsed = parse_formatters(spec_str) if spec_str else []
+        d_default = next((args for kind, args in parsed if kind == "d"), None)
+
         if not val and token not in DERIVED_TOKENS:
-            val = blank_placeholder
+            if d_default is not None:
+                # A per-token default overrides the global
+                # blank_placeholder for THIS token -- it's an explicit,
+                # intended value, so it never needs the empty-marker
+                # cleanup treatment either.
+                val = d_default
+            elif blank_placeholder == "":
+                # Mark as empty rather than returning "" directly, so
+                # cleanup below can remove an adjacent template-literal
+                # hyphen without touching a hyphen that's part of real
+                # data elsewhere in the string (e.g. a negative
+                # field_weight like "-5").
+                return _EMPTY_TOKEN_MARKER
+            else:
+                val = blank_placeholder
+        val = str(val).strip()
+        if parsed:
+            val = apply_parsed_formatters(parsed, val, values.get("node_id", "?"), token)
         # Sanitize for filesystem safety, and replace whitespace with
         # underscores for clean, script-friendly paths.
-        val = str(val).strip()
         val = re.sub(r'[\\/:*?"<>|]', "_", val)
         val = re.sub(r"\s+", "_", val)
         return val
 
     rendered = TOKEN_PATTERN.sub(replace, template)
 
-    if blank_placeholder == "":
-        # An empty value leaves the template's own "-" separators
-        # dangling (e.g. "1143--file.jpg", "-file.jpg", "1143-.jpg").
-        # Clean those up: collapse doubled hyphens, then drop a leading
-        # or trailing one.
+    if _EMPTY_TOKEN_MARKER in rendered:
+        # Remove a hyphen immediately adjacent to an empty token's
+        # marker (either side), then the marker itself. Only touches
+        # hyphens that were the template's own separators around a
+        # genuinely empty substitution -- never a hyphen that's part
+        # of an actual rendered value.
+        marker = re.escape(_EMPTY_TOKEN_MARKER)
+        rendered = re.sub(f"{marker}-|-{marker}|{marker}", "", rendered)
         rendered = re.sub(r"-{2,}", "-", rendered)
-        rendered = re.sub(r"^-|-(?=\.|$)", "", rendered)
 
     return rendered
 
@@ -661,4 +889,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
