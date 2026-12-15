@@ -1,9 +1,10 @@
-# reorganize_export.py
+# remap.py
 
-Reorganizes the flat output of an Islandora Workbench `export_csv` or
-`get_data_from_view` run into a templated, hierarchical directory
-structure on disk, using the export's own manifest CSV as the source
-of truth.
+Remaps the flat output of an Islandora Workbench `export_csv` or
+`get_data_from_view` run to new paths on disk, computed from a
+template of your choosing and the export's own manifest CSV. The
+result can be a hierarchy, flat, or anything in between — that's
+entirely up to the templates you give it.
 
 Standalone — does not modify `islandora_workbench` itself, and never
 moves or deletes anything from your original export. It only copies.
@@ -38,9 +39,10 @@ for Workbench's own purposes, but not usually how you want files
 organized afterward: by collection, by content type, by whatever
 actually makes sense for browsing or archiving.
 
-This script reads that manifest CSV and rebuilds a proper directory
-structure from it — nested by parentage, named however you want, using
-the CSV's own column values as the building blocks.
+This script reads that manifest CSV and computes a new path for every
+file from it — nested by parentage if that's what you ask for, flat if
+it's not, named however you want using the CSV's own column values as
+the building blocks.
 
 ## Requirements
 
@@ -51,7 +53,7 @@ the CSV's own column values as the building blocks.
 ## Quick start
 
 ```bash
-python3 reorganize_export.py \
+python3 remap.py \
     --csv export.csv \
     --folder-template "{field_model}/{title}" \
     --filename-template "{node_id}-{title}.{extension}" \
@@ -385,7 +387,7 @@ disk yet to check against.
 Flat, no subfolders, differentiated purely by filename:
 
 ```bash
-python3 reorganize_export.py --csv export.csv \
+python3 remap.py --csv export.csv \
     --folder-template "" \
     --filename-template "{node_id}-{field_weight:d'0'}-{file_type}.{extension}" \
     --output-dir ./organized
@@ -395,7 +397,7 @@ Nested by content type and title, title-cased and ASCII-folded for a
 clean, portable folder name:
 
 ```bash
-python3 reorganize_export.py --csv export.csv \
+python3 remap.py --csv export.csv \
     --folder-template "{field_model}/{title:a:t:c~40}" \
     --filename-template "{node_id}.{extension}" \
     --output-dir ./organized
@@ -405,7 +407,7 @@ Reliable file-column detection via the original config, with a
 durable log and an updated manifest:
 
 ```bash
-python3 reorganize_export.py --csv export.csv \
+python3 remap.py --csv export.csv \
     --config my_export.yml \
     --folder-template "{node_id}" \
     --filename-template "{node_id}-{file_type}.{extension}" \
@@ -419,7 +421,7 @@ same order as the actual page sequence, title truncated at a word
 boundary so it stays readable:
 
 ```bash
-python3 reorganize_export.py --csv export.csv \
+python3 remap.py --csv export.csv \
     --folder-template "{node_id}" \
     --filename-template "{field_weight:p4}-{title:c~30}.{extension}" \
     --output-dir ./organized
@@ -432,7 +434,7 @@ slug — strip everything except letters/digits/spaces/hyphens, then
 lowercase:
 
 ```bash
-python3 reorganize_export.py --csv export.csv \
+python3 remap.py --csv export.csv \
     --folder-template "{node_id}" \
     --filename-template "{title:r/[^\\w\\s-]//:l}.{extension}" \
     --output-dir ./organized
@@ -445,7 +447,7 @@ multiple people or multiple runs might target the same output
 location, so each run's files are clearly attributable:
 
 ```bash
-python3 reorganize_export.py --csv export.csv \
+python3 remap.py --csv export.csv \
     --folder-template "{username}/{date}/{field_model}" \
     --filename-template "{node_id}.{extension}" \
     --output-dir ./organized
@@ -456,10 +458,12 @@ items than duplicate them — logs which nodes have more than one
 parent instead of copying a file to every one:
 
 ```bash
-python3 reorganize_export.py --csv export.csv \
+python3 remap.py --csv export.csv \
     --folder-template "{node_id}" \
     --filename-template "{node_id}-{file_type}.{extension}" \
     --output-dir ./organized \
     --multi-parent-mode warn \
     --log-file reorganize.log
 ```
+
+
