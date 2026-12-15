@@ -721,6 +721,15 @@ def main():
     if "node_id" not in header:
         sys.exit('Error: CSV has no "node_id" column -- is this a real Workbench manifest?')
 
+    # Normalize once, here, so every later use of row["node_id"] as an
+    # identifier (not just when rendered for display) is consistent --
+    # a node_id with accidental leading/trailing whitespace in the
+    # source CSV would otherwise fail to match when referenced as a
+    # parent elsewhere.
+    for row in rows:
+        if row.get("node_id"):
+            row["node_id"] = row["node_id"].strip()
+
     validate_templates(args.folder_template, args.filename_template, header)
     validate_blank_placeholder(args.blank_placeholder)
     loaded_config = load_yaml_config(args.config) if args.config else None
