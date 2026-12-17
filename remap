@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-reorganize_export.py
+remap.py
 
 Reorganizes the flat output of an Islandora Workbench export_csv/
 get_data_from_view run into a templated, hierarchical directory
@@ -8,7 +8,7 @@ structure, based on the export's own manifest CSV. Standalone --
 doesn't modify islandora_workbench itself.
 
 Usage:
-    python3 reorganize_export.py \\
+    python3 remap.py \\
         --csv /path/to/export.csv \\
         --folder-template "{field_model}/{title}" \\
         --filename-template "{node_id}-{title}.{extension}" \\
@@ -82,7 +82,26 @@ def parse_formatters(spec_str):
         if spec_str[i] == ":":
             i += 1
             continue
+        # Multi-character keywords, checked first since single letters
+        # like 'c' are already taken by other formatters.
+        if spec_str[i : i + 4] == "slug":
+            formatters.append(("slug", None))
+            i += 4
+            continue
+        if spec_str[i : i + 3] == "cap":
+            formatters.append(("cap", None))
+            i += 3
+            continue
         kind = spec_str[i]
+        if kind == "f":
+            # Consumes everything to the end of spec_str, not just to
+            # the next ':' -- a strftime format commonly contains ':'
+            # itself (e.g. "%H:%M:%S"), which would otherwise be
+            # misread as the start of another formatter. This means
+            # ':f...' must be the LAST formatter in a chain.
+            formatters.append(("f", spec_str[i + 1 :]))
+            i = n
+            continue
         if kind == "p":
             j = i + 1
             while j < n and spec_str[j].isdigit():
@@ -117,7 +136,8 @@ def parse_formatters(spec_str):
             i = j + 1
         else:
             raise ValueError(
-                f"Unknown formatter {kind!r} (in {spec_str!r}); expected p, c, r, u, l, t, a, s, or d"
+                f"Unknown formatter {kind!r} (in {spec_str!r}); expected p, c, r, u, l, "
+                f"t, a, s, d, f, cap, or slug"
             )
     return formatters
 
@@ -131,6 +151,42 @@ def apply_ascii_fold(val):
     """
     decomposed = unicodedata.normalize("NFKD", val)
     return decomposed.encode("ascii", "ignore").decode("ascii")
+
+
+def apply_cap(val):
+    """Capitalize the first letter only, forcing the rest lowercase
+    (Python's str.capitalize()) -- distinct from :t, which title-cases
+    every word.
+    """
+    return val.capitalize()
+
+
+def apply_slugify(val):
+    """Lowercase, ASCII-fold, collapse everything that isn't a letter
+    or digit into a single hyphen, and trim any leading or trailing
+    hyphen -- a dedicated shortcut for the common "make this URL/
+    filename-safe" case. The trim step means this isn't quite the
+    same as manually chaining :a:l:r/[^a-z0-9]+/-/ -- that leaves any
+    trailing hyphen from trailing punctuation in place; this doesn't.
+    """
+    val = apply_ascii_fold(val).lower()
+    val = re.sub(r"[^a-z0-9]+", "-", val)
+    return val.strip("-")
+
+
+def apply_strftime(fmt, run_moment):
+    """Format run_moment (the datetime captured once at script start)
+    using strftime codes, e.g. '%Y-%m-%d'. An empty format string
+    falls back to this script's own default
+    (DEFAULT_TIMESTAMP_FORMAT). An invalid format logs a warning and
+    falls back to that same default, rather than crashing the run.
+    """
+    fmt = fmt or DEFAULT_TIMESTAMP_FORMAT
+    try:
+        return run_moment.strftime(fmt)
+    except ValueError as e:
+        logging.warning(f"Invalid strftime format {fmt!r} in template: {e}. Using default.")
+        return run_moment.strftime(DEFAULT_TIMESTAMP_FORMAT)
 
 
 def apply_pad(val, width_str, node_id, token_name):
@@ -214,11 +270,12 @@ def apply_literal_sub(val, old, new):
     return val.replace(old, new)
 
 
-def apply_parsed_formatters(parsed, val, node_id, token_name):
+def apply_parsed_formatters(parsed, val, node_id, token_name, run_moment=None):
     """Apply an already-parsed formatter chain, in order. Skips 'd'
     entries -- the per-token default is resolved earlier, during
     blank-value handling in render_template(), not applied here as a
-    transformation on an already-non-blank value.
+    transformation on an already-non-blank value. run_moment is only
+    needed for 'f' (reformats using the run's own datetime, not val).
     """
     for kind, args in parsed:
         if kind == "d":
@@ -239,12 +296,18 @@ def apply_parsed_formatters(parsed, val, node_id, token_name):
             val = val.title()
         elif kind == "a":
             val = apply_ascii_fold(val)
+        elif kind == "cap":
+            val = apply_cap(val)
+        elif kind == "slug":
+            val = apply_slugify(val)
+        elif kind == "f":
+            val = apply_strftime(args, run_moment) if run_moment else val
     return val
 
 
-def apply_formatters(val, spec_str, node_id, token_name):
+def apply_formatters(val, spec_str, node_id, token_name, run_moment=None):
     """Parse spec_str and apply the resulting formatter chain to val."""
-    return apply_parsed_formatters(parse_formatters(spec_str), val, node_id, token_name)
+    return apply_parsed_formatters(parse_formatters(spec_str), val, node_id, token_name, run_moment)
 
 # Workbench's own export_csv template rows -- skip these if present, they
 # aren't real data.
@@ -489,28 +552,30 @@ def validate_blank_placeholder(blank_placeholder):
         )
 
 
-RUN_LEVEL_TOKENS = {"timestamp", "date", "time", "username", "epoch"}
+DEFAULT_TIMESTAMP_FORMAT = "%Y%m%d_%H%M%S"
+RUN_LEVEL_TOKENS = {"timestamp", "username", "epoch"}
 DERIVED_TOKENS = {"node_id", "file_type", "filename", "extension"} | RUN_LEVEL_TOKENS
 
 
 def get_run_level_tokens():
-    """Compute timestamp/date/time/username/epoch once, at script
-    start -- the same values apply to every file in the run, unlike
-    per-node tokens like file_type. Filename-safe formats (no ':' or
-    '/'). epoch is whole seconds since 1970-01-01, same convention as
-    Unix `date +%s`.
+    """Compute timestamp/username/epoch once, at script start -- the
+    same values apply to every file in the run, unlike per-node
+    tokens like file_type. epoch is whole seconds since 1970-01-01,
+    same convention as Unix `date +%s`. Returns (extras, run_moment) --
+    run_moment is the raw datetime, needed separately so the :f
+    formatter can reformat {timestamp} to something other than the
+    default on demand (e.g. {timestamp:f%Y-%m-%d}).
     """
     now = datetime.now()
-    return {
-        "timestamp": now.strftime("%Y%m%d_%H%M%S"),
-        "date": now.strftime("%Y-%m-%d"),
-        "time": now.strftime("%H-%M-%S"),
+    extras = {
+        "timestamp": now.strftime(DEFAULT_TIMESTAMP_FORMAT),
         "username": getpass.getuser(),
         "epoch": str(int(now.timestamp())),
     }
+    return extras, now
 
 
-def render_template(template, row, extra=None, blank_placeholder=""):
+def render_template(template, row, extra=None, blank_placeholder="", run_moment=None):
     """Fill a {token} template from a row dict plus optional extras
     (filename/extension/file_type). A blank real CSV column renders as
     blank_placeholder, not the node's own ID -- substituting a
@@ -549,7 +614,7 @@ def render_template(template, row, extra=None, blank_placeholder=""):
                 val = blank_placeholder
         val = str(val).strip()
         if parsed:
-            val = apply_parsed_formatters(parsed, val, values.get("node_id", "?"), token)
+            val = apply_parsed_formatters(parsed, val, values.get("node_id", "?"), token, run_moment)
         # Sanitize for filesystem safety, and replace whitespace with
         # underscores for clean, script-friendly paths.
         val = re.sub(r'[\\/:*?"<>|]', "_", val)
@@ -594,7 +659,8 @@ def get_deduped_path(path, claimed_paths):
 
 
 def render_node_folder_segment(
-    row, node_id, folder_template, file_type=None, blank_placeholder="", run_extras=None
+    row, node_id, folder_template, file_type=None, blank_placeholder="",
+    run_extras=None, run_moment=None,
 ):
     """Render one node's own folder segment. file_type only applies to
     the leaf whose file is being placed -- leave it None for ancestors.
@@ -604,12 +670,12 @@ def render_node_folder_segment(
         extra["file_type"] = file_type
     if run_extras:
         extra.update(run_extras)
-    return render_template(folder_template, row, extra, blank_placeholder)
+    return render_template(folder_template, row, extra, blank_placeholder, run_moment)
 
 
 def build_ancestor_path(
     node_id, rows_by_id, folder_template, output_dir, warned_missing_parents,
-    blank_placeholder="", run_extras=None,
+    blank_placeholder="", run_extras=None, run_moment=None,
 ):
     """Build the path for node_id's ancestors only (not its own
     segment -- callers add that via render_node_folder_segment()).
@@ -624,19 +690,23 @@ def build_ancestor_path(
         visited.add(current)
         row = rows_by_id.get(current)
         if row is None:
-            # Parent is out of scope for this export -- use its bare ID.
+            # Parent is out of scope for this export -- contributes no
+            # segment at all (there's no row to render --folder-template
+            # against anyway), rather than falling back to its bare ID.
+            # The walk has to stop here regardless, since there's no row
+            # to find this node's own parent from.
             if current not in warned_missing_parents:
                 logging.warning(
                     f"Node {current} is referenced as a parent but isn't "
-                    f"itself a row in this CSV; using its bare node ID for "
-                    f"that path segment."
+                    f"itself a row in this CSV; no folder segment added "
+                    f"for it."
                 )
                 warned_missing_parents.add(current)
-            segments.append(current)
             break
         segments.append(
             render_node_folder_segment(
-                row, current, folder_template, blank_placeholder=blank_placeholder, run_extras=run_extras
+                row, current, folder_template, blank_placeholder=blank_placeholder,
+                run_extras=run_extras, run_moment=run_moment,
             )
         )
         current = row.get("_first_parent_id")
@@ -690,7 +760,7 @@ def setup_logging(log_file_path):
             logging.Formatter("%(asctime)s %(levelname)s: %(message)s")
         )
         root_logger.addHandler(file_handler)
-        logging.info(f"=== reorganize_export.py run started, log: {log_file_path} ===")
+        logging.info(f"=== remap.py run started, log: {log_file_path} ===")
 
 
 def write_updated_manifest(csv_path, header, rows, new_values, subdelimiter):
@@ -733,7 +803,7 @@ def main():
     validate_templates(args.folder_template, args.filename_template, header)
     validate_blank_placeholder(args.blank_placeholder)
     loaded_config = load_yaml_config(args.config) if args.config else None
-    run_extras = get_run_level_tokens()
+    run_extras, run_moment = get_run_level_tokens()
     file_columns = determine_file_columns(header, rows, args, loaded_config)
     if not file_columns:
         sys.exit(
@@ -769,7 +839,7 @@ def main():
         # has, since none of them represent a specific file_type.
         ancestor_dir = build_ancestor_path(
             node_id, rows_by_id, args.folder_template, args.output_dir,
-            warned_missing_parents, args.blank_placeholder, run_extras,
+            warned_missing_parents, args.blank_placeholder, run_extras, run_moment,
         )
 
         for col in file_columns:
@@ -798,14 +868,14 @@ def main():
                 filename_extra = {"filename": stem, "extension": ext, "file_type": file_type_label}
                 filename_extra.update(run_extras)
                 filename = render_template(
-                    args.filename_template, row, filename_extra, args.blank_placeholder,
+                    args.filename_template, row, filename_extra, args.blank_placeholder, run_moment,
                 )
                 # This node's OWN folder segment, rendered per file column
                 # so {file_type} can vary -- then joined under the shared
                 # ancestor path computed above.
                 own_segment = render_node_folder_segment(
                     row, node_id, args.folder_template, file_type=file_type_label,
-                    blank_placeholder=args.blank_placeholder, run_extras=run_extras,
+                    blank_placeholder=args.blank_placeholder, run_extras=run_extras, run_moment=run_moment,
                 )
                 node_dir = os.path.join(ancestor_dir, own_segment)
                 dest_path = os.path.join(node_dir, filename)
@@ -842,18 +912,21 @@ def main():
                                 warned_missing_parents,
                                 args.blank_placeholder,
                                 run_extras,
+                                run_moment,
                             )
                             other_parent_row = rows_by_id.get(other_parent)
                             if other_parent_row is not None:
                                 other_parent_segment = render_node_folder_segment(
                                     other_parent_row, other_parent, args.folder_template,
                                     blank_placeholder=args.blank_placeholder, run_extras=run_extras,
+                                    run_moment=run_moment,
                                 )
                             else:
                                 other_parent_segment = other_parent
                             this_node_segment = render_node_folder_segment(
                                 row, node_id, args.folder_template, file_type=file_type_label,
                                 blank_placeholder=args.blank_placeholder, run_extras=run_extras,
+                                run_moment=run_moment,
                             )
                             other_node_dir = os.path.join(
                                 other_parent_ancestors, other_parent_segment, this_node_segment
